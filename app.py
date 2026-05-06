@@ -21,6 +21,7 @@ import unicodedata
 
 import requests
 from dotenv import load_dotenv
+from query_templates import match_template
 
 load_dotenv()
 
@@ -77,6 +78,8 @@ REGLAS ESTRICTAS — debes seguirlas SIEMPRE:
 6. Para obtener etiquetas legibles usa: rdfs:label ?label . FILTER(LANG(?label) = "es")
 7. NUNCA incluyas texto después de la última llave de cierre }.
 8. Si no puedes generar una consulta útil, escribe: SELECT ?error WHERE { BIND("no_posible" AS ?error) }
+9. NUNCA uses FILTER para escribir triples. Esto es incorrecto: FILTER(dbr:Europe dbo:partOf ?pais)
+10. Las variables deben ser ASCII y empezar por ?, por ejemplo ?pais, ?persona, ?total
 
 EJEMPLOS CORRECTOS:
 
@@ -189,6 +192,9 @@ REGLAS ESTRICTAS:
    SERVICE wikibase:label { bd:serviceParam wikibase:language "es,en" . }
 4. Añade LIMIT 20 salvo que sea COUNT o ASK.
 5. NUNCA incluyas texto después de la última llave }.
+6. Las variables deben ser ASCII: ?provincia, ?cantidad, ?ubicacion. Nunca uses ?tablaPeriódica.
+7. NUNCA pongas prefijos delante de variables. `wd:?provincia` es inválido; usa `?provincia`.
+8. Si no conoces un QID con seguridad, usa una búsqueda por etiqueta con `rdfs:label`.
 
 EJEMPLOS:
 
@@ -211,6 +217,27 @@ SELECT ?fecha WHERE {
   wd:Q5593 wdt:P569 ?fecha .
   SERVICE wikibase:label { bd:serviceParam wikibase:language "es,en" . }
 } LIMIT 1
+
+Pregunta: ¿Cuántos elementos hay en la tabla periódica?
+PREFIX wd:  <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX bd: <http://www.bigdata.com/rdf#>
+SELECT (COUNT(DISTINCT ?elemento) AS ?cantidad) WHERE {
+  ?elemento wdt:P31 wd:Q11344 .
+}
+
+Pregunta: ¿Dónde está ubicado Jaén?
+PREFIX wd:  <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX bd: <http://www.bigdata.com/rdf#>
+SELECT ?ubicacionLabel WHERE {
+  ?item rdfs:label "Jaén"@es .
+  ?item wdt:P131 ?ubicacion .
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "es,en" . }
+} LIMIT 20
 """
 
 CORRECTION_PROMPT = """\
@@ -226,6 +253,8 @@ Genera una consulta SPARQL corregida para el endpoint {endpoint}.
 Responde ÚNICAMENTE con la consulta SPARQL corregida. Sin texto adicional.
 Recuerda: URIs de recursos siempre en inglés (dbr:Spain, no dbr:España).
 Declara todos los PREFIX necesarios incluido rdf:.
+Las variables deben ser ASCII y nunca llevar prefijo: usa ?provincia, no wd:?provincia.
+No metas triples dentro de FILTER(...).
 """
 
 # ─── LLM CLIENT ───────────────────────────────────────────────────────────────
@@ -397,7 +426,43 @@ def fix_common_issues(query: str, endpoint: str) -> str:
         flags=re.IGNORECASE,
     )
 
-    # 5. Asegurar LIMIT si es SELECT y no hay LIMIT (evita timeouts)
+    # 5. Normalizar variables para que usen solo ASCII
+    variable_map = {}
+
+    def normalize_variable_name(match):
+        original = match.group(0)
+        if original not in variable_map:
+            ascii_name = unicodedata.normalize("NFKD", original[1:])
+            ascii_name = "".join(ch for ch in ascii_name if ch.isascii())
+            ascii_name = re.sub(r"[^A-Za-z0-9_]", "_", ascii_name)
+            ascii_name = re.sub(r"_+", "_", ascii_name).strip("_")
+            if not ascii_name:
+                ascii_name = "var"
+            if not re.match(r"[A-Za-z_]", ascii_name):
+                ascii_name = f"var_{ascii_name}"
+            variable_map[original] = f"?{ascii_name}"
+        return variable_map[original]
+
+    query = re.sub(r"\?[^\s\.,;\)\(\{\}]+", normalize_variable_name, query)
+
+    # 6. Corregir variables mal escritas con prefijo, por ejemplo wd:?provincia
+    query = re.sub(r"\b(?:wd|wdt|dbo|dbr|dbp|rdf|rdfs|xsd):(\?\w+)\b", r"\1", query)
+
+    # 7. Convertir FILTER(subject predicate object) en triple normal
+    triple_filter_pattern = re.compile(
+        r"FILTER\s*\(\s*([^\s\)]+)\s+([^\s\)]+)\s+([^\s\)]+)\s*\)\s*\.?",
+        re.IGNORECASE,
+    )
+
+    def replace_triple_filter(match):
+        left, predicate, right = match.groups()
+        if predicate.upper() in {"=", "!=", "<", ">", "<=", ">=", "IN"}:
+            return match.group(0)
+        return f"{left} {predicate} {right} ."
+
+    query = triple_filter_pattern.sub(replace_triple_filter, query)
+
+    # 8. Asegurar LIMIT si es SELECT y no hay LIMIT (evita timeouts)
     if re.search(r"\bSELECT\b", query, re.I) and not re.search(r"\bLIMIT\b", query, re.I):
         query = query.rstrip() + "\nLIMIT 20"
 
@@ -510,20 +575,25 @@ def generate_and_run(question: str, endpoint: str) -> None:
     # modelos respetan el rol "system" en /api/generate)
     full_prompt = f"{system}\n\nPregunta: {question}\n"
 
-    print(f"\n  ℹ️  Generando consulta SPARQL para [{endpoint.upper()}]...")
-    t0 = time.time()
+    template_query = match_template(question, endpoint)
+    if template_query:
+        print(f"\n  ℹ️  Usando plantilla SPARQL fiable para [{endpoint.upper()}]...")
+        sparql = template_query
+    else:
+        print(f"\n  ℹ️  Generando consulta SPARQL para [{endpoint.upper()}]...")
+        t0 = time.time()
 
-    try:
-        raw = call_llm(full_prompt)
-    except Exception as e:
-        print(f"  ❌ Error al contactar con el LLM: {e}")
-        return
+        try:
+            raw = call_llm(full_prompt)
+        except Exception as e:
+            print(f"  ❌ Error al contactar con el LLM: {e}")
+            return
 
-    elapsed = time.time() - t0
-    print(f"  ℹ️  Respuesta del LLM recibida en {elapsed:.2f}s.")
+        elapsed = time.time() - t0
+        print(f"  ℹ️  Respuesta del LLM recibida en {elapsed:.2f}s.")
 
-    sparql = extract_sparql(raw)
-    sparql = fix_common_issues(sparql, endpoint)
+        sparql = extract_sparql(raw)
+        sparql = fix_common_issues(sparql, endpoint)
 
     # Mostrar la consulta generada
     sep = "=" * 60

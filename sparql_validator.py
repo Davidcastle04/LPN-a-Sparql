@@ -5,6 +5,7 @@ También limpia la salida bruta del LLM antes de validar.
 """
 
 import re
+import unicodedata
 
 try:
     from rdflib.plugins.sparql import prepareQuery
@@ -53,6 +54,58 @@ def clean_llm_output(raw: str) -> str:
         cleaned_lines.append(line)
 
     return "\n".join(cleaned_lines).strip()
+
+
+def sanitize_sparql_query(query: str) -> str:
+    """
+    Aplica correcciones mecánicas a errores comunes del LLM:
+      - variables con acentos o caracteres no ASCII
+      - variables escritas como wd:?x o dbr:?x
+      - triples envueltos erróneamente en FILTER(...)
+    """
+    query = _normalize_variable_names(query)
+    query = _strip_prefixed_variables(query)
+    query = _rewrite_triple_filter_as_triple(query)
+    return query.strip()
+
+
+def _normalize_variable_names(query: str) -> str:
+    variable_map = {}
+
+    def replace(match):
+        original = match.group(0)
+        if original not in variable_map:
+            ascii_name = unicodedata.normalize("NFKD", original[1:])
+            ascii_name = "".join(ch for ch in ascii_name if ch.isascii())
+            ascii_name = re.sub(r"[^A-Za-z0-9_]", "_", ascii_name)
+            ascii_name = re.sub(r"_+", "_", ascii_name).strip("_")
+            if not ascii_name:
+                ascii_name = "var"
+            if not re.match(r"[A-Za-z_]", ascii_name):
+                ascii_name = f"var_{ascii_name}"
+            variable_map[original] = f"?{ascii_name}"
+        return variable_map[original]
+
+    return re.sub(r"\?[^\s\.,;\)\(\{\}]+", replace, query)
+
+
+def _strip_prefixed_variables(query: str) -> str:
+    return re.sub(r"\b(?:wd|wdt|dbo|dbr|dbp|rdf|rdfs|xsd):(\?\w+)\b", r"\1", query)
+
+
+def _rewrite_triple_filter_as_triple(query: str) -> str:
+    pattern = re.compile(
+        r"FILTER\s*\(\s*([^\s\)]+)\s+([^\s\)]+)\s+([^\s\)]+)\s*\)\s*\.?",
+        re.IGNORECASE,
+    )
+
+    def replace(match):
+        left, predicate, right = match.groups()
+        if predicate.upper() in {"=", "!=", "<", ">", "<=", ">=", "IN"}:
+            return match.group(0)
+        return f"{left} {predicate} {right} ."
+
+    return pattern.sub(replace, query)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -104,6 +157,12 @@ def quick_sanity_checks(query: str) -> list:
         r"(COUNT|SUM|AVG|MIN|MAX)\s*\(", query, re.IGNORECASE
     ):
         warnings.append("GROUP BY sin función de agregación en SELECT.")
+
+    if re.search(r"\b(?:wd|wdt|dbo|dbr|dbp):\?\w+\b", query):
+        warnings.append("Hay variables mal escritas con prefijo, por ejemplo `wd:?x`.")
+
+    if re.search(r"FILTER\s*\(\s*[^\s\)]+\s+(?:wdt:|dbo:|dbp:|rdf:|rdfs:)[^\s\)]+\s+[^\s\)]+\s*\)", query, re.IGNORECASE):
+        warnings.append("Se detectó un triple metido dentro de FILTER(...); debe ir como patrón normal.")
 
     # Variables en SELECT no definidas en WHERE (simplificado)
     select_vars = set(re.findall(r"SELECT\s+(.*?)WHERE", query, re.IGNORECASE | re.DOTALL))

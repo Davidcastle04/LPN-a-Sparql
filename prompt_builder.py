@@ -25,6 +25,9 @@ REGLAS OBLIGATORIAS:
    Ejemplo: "Alemania" → dbr:Germany, "España" → dbr:Spain.
 6. Termina cada triple de la cláusula WHERE con un punto (.).
 7. Usa (COUNT(?x) AS ?total) con paréntesis en SELECT al agregar.
+8. NUNCA uses FILTER para escribir triples. Esto es incorrecto: FILTER(dbr:Europe dbo:partOf ?pais).
+   Los triples van siempre como patrones normales: ?pais dbo:continent dbr:Europe .
+9. Las variables SIEMPRE deben ser ASCII y empezar por ?, por ejemplo ?pais, ?total, ?ubicacion.
 """
 
 SYSTEM_PROMPT_WIKIDATA = """Eres un experto en SPARQL y en el endpoint público de Wikidata.
@@ -45,6 +48,12 @@ REGLAS OBLIGATORIAS:
 5. Usa propiedades directas (wdt:Pxxx) cuando sea posible.
 6. Los identificadores de entidades son QIDs (ej: wd:Q76 para Barack Obama).
    Usa los QIDs correctos que conoces del entrenamiento.
+7. Las variables SIEMPRE deben ser ASCII: usa ?tablaPeriodica, ?provincia, ?cantidad.
+   NUNCA uses variables con tildes como ?tablaPeriódica.
+8. NUNCA pongas un prefijo delante de una variable. Esto es incorrecto: wd:?provincia.
+   Lo correcto es: ?provincia
+9. Si no conoces con seguridad un QID, busca la entidad por etiqueta en vez de inventarlo.
+   Ejemplo: ?item rdfs:label "Jaén"@es .
 """
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -96,6 +105,27 @@ SELECT ?ciudad ?nombre ?poblacion WHERE {
   FILTER(LANG(?nombre) = "es")
 } ORDER BY DESC(?poblacion) LIMIT 10""",
     },
+    {
+        "question": "¿Cuáles son las provincias de Andalucía?",
+        "sparql": """PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX dbo: <http://dbpedia.org/ontology/>
+PREFIX dbr: <http://dbpedia.org/resource/>
+SELECT ?provinciaLabel WHERE {
+  ?provincia rdf:type dbo:Province .
+  ?provincia dbo:country dbr:Spain .
+  ?provincia dbo:isPartOf dbr:Andalusia .
+  ?provincia rdfs:label ?provinciaLabel .
+  FILTER(LANG(?provinciaLabel) = "es")
+} ORDER BY ?provinciaLabel LIMIT 20""",
+    },
+    {
+        "question": "¿Cuántos elementos hay en la tabla periódica?",
+        "sparql": """PREFIX dbo: <http://dbpedia.org/ontology/>
+SELECT (COUNT(DISTINCT ?elemento) AS ?total) WHERE {
+  ?elemento a dbo:ChemicalElement .
+}""",
+    },
 ]
 
 FEW_SHOT_WIKIDATA = [
@@ -120,6 +150,39 @@ SELECT ?inventorLabel WHERE {
   wd:Q11035 wdt:P61 ?inventor .
   SERVICE wikibase:label { bd:serviceParam wikibase:language "es,en". }
 } LIMIT 5""",
+    },
+    {
+        "question": "¿Cuántos elementos hay en la tabla periódica?",
+        "sparql": """PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+SELECT (COUNT(DISTINCT ?elemento) AS ?cantidad) WHERE {
+  ?elemento wdt:P31 wd:Q11344 .
+}""",
+    },
+    {
+        "question": "¿Dónde está ubicado Jaén?",
+        "sparql": """PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX bd: <http://www.bigdata.com/rdf#>
+SELECT ?ubicacionLabel WHERE {
+  ?item rdfs:label "Jaén"@es .
+  ?item wdt:P131 ?ubicacion .
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "es,en". }
+} LIMIT 20""",
+    },
+    {
+        "question": "¿Cuáles son las provincias de Andalucía?",
+        "sparql": """PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX bd: <http://www.bigdata.com/rdf#>
+SELECT ?provinciaLabel WHERE {
+  ?provincia wdt:P31 wd:Q95074 .
+  ?provincia wdt:P131 wd:Q5783 .
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "es,en". }
+} ORDER BY ?provinciaLabel LIMIT 20""",
     },
 ]
 
@@ -189,6 +252,10 @@ Error detectado:
 
 Por favor, genera una nueva consulta SPARQL corregida para el endpoint de {endpoint}.
 Responde ÚNICAMENTE con la consulta SPARQL corregida, sin explicaciones.
+Recuerda estas restricciones:
+- Variables solo ASCII, por ejemplo ?provincia, nunca ?provinciaÁ.
+- Nunca uses `wd:?x`, `dbr:?x` ni ningún prefijo delante de variables.
+- Nunca metas triples dentro de FILTER(...).
 
 SPARQL corregido:
 """

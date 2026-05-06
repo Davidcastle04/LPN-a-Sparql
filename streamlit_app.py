@@ -10,6 +10,7 @@ import os
 import time
 import streamlit as st
 from dotenv import load_dotenv
+from query_templates import match_template
 
 load_dotenv()
 
@@ -17,7 +18,12 @@ load_dotenv()
 from input_handler import process_input
 from prompt_builder import build_prompt, build_correction_prompt
 from llm_client import LLMClient
-from sparql_validator import clean_llm_output, validate_sparql, quick_sanity_checks
+from sparql_validator import (
+    clean_llm_output,
+    sanitize_sparql_query,
+    validate_sparql,
+    quick_sanity_checks,
+)
 from endpoint_client import execute_query
 from result_formatter import results_to_csv
 
@@ -196,17 +202,24 @@ if run_btn and question.strip():
         st.error(f"❌ {input_data['error']}")
     else:
         client = LLMClient()
+        template_query = match_template(input_data["normalized"], endpoint)
 
-        with st.spinner("🤖 El LLM está generando la consulta SPARQL..."):
-            t0 = time.perf_counter()
-            prompt = build_prompt(input_data["normalized"], endpoint)
-            try:
-                raw = client.generate(prompt)
-                gen_time = round(time.perf_counter() - t0, 2)
-                query = clean_llm_output(raw)
-            except RuntimeError as e:
-                st.error(str(e))
-                st.stop()
+        if template_query:
+            gen_time = 0.0
+            query = template_query
+            st.info("Se ha usado una plantilla SPARQL fiable para esta pregunta.")
+        else:
+            with st.spinner("🤖 El LLM está generando la consulta SPARQL..."):
+                t0 = time.perf_counter()
+                prompt = build_prompt(input_data["normalized"], endpoint)
+                try:
+                    raw = client.generate(prompt)
+                    gen_time = round(time.perf_counter() - t0, 2)
+                    query = clean_llm_output(raw)
+                    query = sanitize_sparql_query(query)
+                except RuntimeError as e:
+                    st.error(str(e))
+                    st.stop()
 
         # Validación
         is_valid, err_msg = validate_sparql(query)
@@ -218,6 +231,7 @@ if run_btn and question.strip():
                 try:
                     corrected = client.generate(corr_prompt)
                     query = clean_llm_output(corrected)
+                    query = sanitize_sparql_query(query)
                     is_valid, err_msg = validate_sparql(query)
                 except RuntimeError as e:
                     st.error(str(e))
